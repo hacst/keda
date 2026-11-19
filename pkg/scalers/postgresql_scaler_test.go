@@ -2,11 +2,14 @@ package scalers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
+	awsutils "github.com/kedacore/keda/v2/pkg/scalers/aws"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 )
 
@@ -213,6 +216,181 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 		}
 		if err == nil && testData.raisesError {
 			t.Error("Expected error but got success")
+		}
+	}
+}
+
+var testPodIdentityAwsPostgreSQLConnectionstring = []postgreSQLConnectionStringTestData{
+	// awsRegion from trigger metadata
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "test.abc123.eu-west-1.rds.amazonaws.com", "port": "5432", "dbName": "testDb", "userName": "user", "sslmode": "require", "awsRegion": "eu-west-1"}, connectionString: "host=test.abc123.eu-west-1.rds.amazonaws.com port=5432 user=user dbname=testDb sslmode=require"},
+	// awsRegion from authParams
+	{metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "test.abc123.eu-west-1.rds.amazonaws.com", "port": "5432", "dbName": "testDb", "userName": "user", "sslmode": "require"}, authParam: map[string]string{"awsRegion": "eu-west-1"}, connectionString: "host=test.abc123.eu-west-1.rds.amazonaws.com port=5432 user=user dbname=testDb sslmode=require"},
+}
+
+func TestPodIdentityAwsPostgreSQLConnectionStringGeneration(t *testing.T) {
+	for _, testData := range testPodIdentityAwsPostgreSQLConnectionstring {
+		meta, podIdentity, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+			ResolvedEnv:     testData.resolvedEnv,
+			TriggerMetadata: testData.metadata,
+			AuthParams:      testData.authParam,
+			PodIdentity:     kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
+			TriggerIndex:    0,
+		})
+		if err != nil {
+			t.Fatal("Could not parse metadata:", err)
+		}
+
+		if meta.Connection != testData.connectionString {
+			t.Errorf("Error generating connectionString, expected '%s' and get '%s'", testData.connectionString, meta.Connection)
+		}
+		if podIdentity.Provider != kedav1alpha1.PodIdentityProviderAws {
+			t.Errorf("Expected pod identity provider '%s' but got '%s'", kedav1alpha1.PodIdentityProviderAws, podIdentity.Provider)
+		}
+		if meta.AwsRegion != "eu-west-1" {
+			t.Errorf("Expected awsRegion 'eu-west-1' but got '%s'", meta.AwsRegion)
+		}
+		if !meta.awsAuthContext.awsAuthorization.UsingPodIdentity {
+			t.Error("Expected awsAuthorization to use pod identity")
+		}
+		if meta.awsAuthContext.awsAuthorization.AwsRegion != "eu-west-1" {
+			t.Errorf("Expected awsAuthorization region 'eu-west-1' but got '%s'", meta.awsAuthContext.awsAuthorization.AwsRegion)
+		}
+	}
+}
+
+func TestPodIdentityAwsPostgreSQLRoleArn(t *testing.T) {
+	roleArn := "arn:aws:iam::123456789012:role/keda"
+	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"query":            "test_query",
+			"targetQueryValue": "5",
+			"host":             "test.abc123.eu-west-1.rds.amazonaws.com",
+			"port":             "5432",
+			"dbName":           "testDb",
+			"userName":         "user",
+			"sslmode":          "require",
+			"awsRegion":        "eu-west-1",
+		},
+		PodIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws, RoleArn: &roleArn},
+	})
+	if err != nil {
+		t.Fatal("Could not parse metadata:", err)
+	}
+
+	if meta.awsAuthContext.awsAuthorization.AwsRoleArn != roleArn {
+		t.Errorf("Expected awsRoleArn '%s' but got '%s'", roleArn, meta.awsAuthContext.awsAuthorization.AwsRoleArn)
+	}
+}
+
+func TestPodIdentityAwsPostgreSQLMetadataErrors(t *testing.T) {
+	tests := map[string]struct {
+		metadata   map[string]string
+		authParams map[string]string
+	}{
+		"missing awsRegion": {
+			metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "test_host", "port": "5432", "dbName": "testDb", "userName": "user", "sslmode": "require"},
+		},
+		"connection string is not supported": {
+			metadata:   map[string]string{"query": "test_query", "targetQueryValue": "5", "awsRegion": "eu-west-1"},
+			authParams: map[string]string{"connection": "postgresql://localhost:5432"},
+		},
+		"missing host": {
+			metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "port": "5432", "dbName": "testDb", "userName": "user", "sslmode": "require", "awsRegion": "eu-west-1"},
+		},
+		"missing userName": {
+			metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "test_host", "port": "5432", "dbName": "testDb", "sslmode": "require", "awsRegion": "eu-west-1"},
+		},
+		"multiple hosts are not supported": {
+			metadata: map[string]string{"query": "test_query", "targetQueryValue": "5", "host": "host1,host2", "port": "5432", "dbName": "testDb", "userName": "user", "sslmode": "require", "awsRegion": "eu-west-1"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+				TriggerMetadata: tt.metadata,
+				AuthParams:      tt.authParams,
+				PodIdentity:     kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
+			})
+			if err == nil {
+				t.Error("Expected error but got success")
+			}
+		})
+	}
+}
+
+func TestPodIdentityAwsPostgreSQLConnConfig(t *testing.T) {
+	meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+		TriggerMetadata: map[string]string{
+			"query":            "test_query",
+			"targetQueryValue": "5",
+			"host":             "test.abc123.eu-west-1.rds.amazonaws.com",
+			"port":             "5432",
+			"dbName":           "testDb",
+			"userName":         "keda_user",
+			"sslmode":          "require",
+			"awsRegion":        "eu-west-1",
+		},
+		PodIdentity: kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
+	})
+	if err != nil {
+		t.Fatal("Could not parse metadata:", err)
+	}
+
+	// The generated connection string has to be parseable by pgx, as the AWS
+	// path opens the connection through stdlib.GetConnector instead of sql.Open
+	connConfig, err := pgx.ParseConfig(meta.Connection)
+	if err != nil {
+		t.Fatal("Could not parse the generated connection string:", err)
+	}
+
+	if connConfig.Password != "" {
+		t.Errorf("Expected no password in the connection string, got %q", connConfig.Password)
+	}
+	if connConfig.Host != "test.abc123.eu-west-1.rds.amazonaws.com" {
+		t.Errorf("Unexpected host %q", connConfig.Host)
+	}
+	if connConfig.Port != 5432 {
+		t.Errorf("Unexpected port %d", connConfig.Port)
+	}
+	if connConfig.User != "keda_user" {
+		t.Errorf("Unexpected user %q", connConfig.User)
+	}
+	if connConfig.Database != "testDb" {
+		t.Errorf("Unexpected database %q", connConfig.Database)
+	}
+}
+
+func TestGetAwsAuthToken(t *testing.T) {
+	meta := &postgreSQLMetadata{
+		Host:      "test.abc123.eu-west-1.rds.amazonaws.com",
+		Port:      "5432",
+		UserName:  "keda_user",
+		AwsRegion: "eu-west-1",
+		awsAuthContext: awsAuthContext{
+			awsAuthorization: awsutils.AuthorizationMetadata{
+				AwsRegion:          "eu-west-1",
+				AwsAccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+				AwsSecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				TriggerUniqueKey:   "test-postgresql-aws-token",
+			},
+		},
+	}
+	defer awsutils.ClearAwsConfig(meta.awsAuthContext.awsAuthorization)
+
+	token, err := getAwsAuthToken(context.Background(), meta)
+	if err != nil {
+		t.Fatal("Could not generate the AWS RDS IAM auth token:", err)
+	}
+
+	if !strings.HasPrefix(token, "test.abc123.eu-west-1.rds.amazonaws.com:5432/?Action=connect") {
+		t.Errorf("Unexpected auth token %q", token)
+	}
+	// A token is only valid for 15 minutes, which is why it is generated for
+	// every new connection instead of being stored in the connection string
+	for _, expected := range []string{"DBUser=keda_user", "X-Amz-Credential=AKIAIOSFODNN7EXAMPLE", "eu-west-1%2Frds-db%2Faws4_request", "X-Amz-Expires=900"} {
+		if !strings.Contains(token, expected) {
+			t.Errorf("Expected auth token to contain %q, got %q", expected, token)
 		}
 	}
 }

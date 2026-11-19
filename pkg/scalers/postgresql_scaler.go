@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 	"time"
@@ -12,12 +13,15 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	rdsauth "github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/go-logr/logr"
-	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL drive required for this scaler
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver required for this scaler
 	v2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/metrics/pkg/apis/external_metrics"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
+	awsutils "github.com/kedacore/keda/v2/pkg/scalers/aws"
 	"github.com/kedacore/keda/v2/pkg/scalers/azure"
 	"github.com/kedacore/keda/v2/pkg/scalers/scalersconfig"
 	kedautil "github.com/kedacore/keda/v2/pkg/util"
@@ -48,12 +52,17 @@ type postgreSQLMetadata struct {
 	Query                      string  `keda:"name=query,                      order=triggerMetadata"`
 	triggerIndex               int
 	azureAuthContext           azureAuthContext
+	awsAuthContext             awsAuthContext
 
 	Host     string `keda:"name=host,     order=authParams;triggerMetadata, optional"`
 	Port     string `keda:"name=port,     order=authParams;triggerMetadata, optional"`
 	UserName string `keda:"name=userName, order=authParams;triggerMetadata, optional"`
 	DBName   string `keda:"name=dbName,   order=authParams;triggerMetadata, optional"`
 	SslMode  string `keda:"name=sslmode,  order=authParams;triggerMetadata, optional"`
+
+	// AwsRegion is only used when authenticating against Amazon RDS/Aurora with
+	// IAM database authentication (podIdentity provider `aws`).
+	AwsRegion string `keda:"name=awsRegion, order=authParams;triggerMetadata, optional"`
 
 	Password string `keda:"name=password, order=authParams;resolvedEnv, optional"`
 }
@@ -87,6 +96,12 @@ func (p *postgreSQLMetadata) Validate() error {
 type azureAuthContext struct {
 	cred  *azidentity.ChainedTokenCredential
 	token *azcore.AccessToken
+}
+
+// awsAuthContext holds the state needed to generate Amazon RDS IAM
+// authentication tokens.
+type awsAuthContext struct {
+	awsAuthorization awsutils.AuthorizationMetadata
 }
 
 // NewPostgreSQLScaler creates a new postgreSQL scaler
@@ -147,6 +162,34 @@ func parsePostgreSQLMetadata(logger logr.Logger, config *scalersconfig.ScalerCon
 
 		params = append(params, "%PASSWORD%")
 		meta.Connection = strings.Join(params, " ")
+	case kedav1alpha1.PodIdentityProviderAws:
+		if meta.Connection != "" {
+			return nil, authPodIdentity, fmt.Errorf("connection string can't be used with AWS pod identity, provide host, port, userName, dbName and sslmode instead")
+		}
+		if meta.AwsRegion == "" {
+			return nil, authPodIdentity, fmt.Errorf("no awsRegion given")
+		}
+		// An RDS IAM authentication token is signed for a single endpoint, so the
+		// multi host syntax supported by libpq can't be used here.
+		if strings.Contains(meta.Host, ",") {
+			return nil, authPodIdentity, fmt.Errorf("only a single host is supported with AWS pod identity")
+		}
+		// IAM database authentication sends the token as the password, so it must
+		// not be transmitted in clear text.
+		if meta.SslMode == "disable" {
+			logger.Info("Warning: sslmode is disabled while using AWS IAM database authentication, so the authentication token is sent unencrypted and can be intercepted. Set sslmode to require or stronger, see https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html")
+		}
+
+		auth, err := awsutils.GetAwsAuthorization(config.TriggerUniqueKey, meta.AwsRegion, config.PodIdentity, config.TriggerMetadata, config.AuthParams, config.ResolvedEnv)
+		if err != nil {
+			return nil, authPodIdentity, err
+		}
+		meta.awsAuthContext.awsAuthorization = auth
+		authPodIdentity = kedav1alpha1.AuthPodIdentity{Provider: config.PodIdentity.Provider}
+
+		// The password is not part of the connection string, a fresh RDS IAM
+		// authentication token is set on every new connection instead.
+		meta.Connection = strings.Join(buildConnArray(meta), " ")
 	}
 	meta.triggerIndex = config.TriggerIndex
 
@@ -166,6 +209,10 @@ func buildConnArray(meta *postgreSQLMetadata) []string {
 
 func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity kedav1alpha1.AuthPodIdentity, logger logr.Logger) (*sql.DB, error) {
 	connectionString := meta.Connection
+
+	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderAws {
+		return getAwsIamConnection(ctx, meta, logger)
+	}
 
 	if podIdentity.Provider == kedav1alpha1.PodIdentityProviderAzureWorkload {
 		accessToken, err := getAzureAccessToken(ctx, meta, azureDatabasePostgresResource)
@@ -189,8 +236,42 @@ func getConnection(ctx context.Context, meta *postgreSQLMetadata, podIdentity ke
 	return db, nil
 }
 
+// getAwsIamConnection opens a connection which generates a fresh Amazon RDS IAM
+// authentication token for every connection it establishes. A token is only
+// valid for 15 minutes, so it must not be stored in the connection string,
+// otherwise the pool would eventually dial RDS with an expired token.
+func getAwsIamConnection(ctx context.Context, meta *postgreSQLMetadata, logger logr.Logger) (*sql.DB, error) {
+	connConfig, err := pgx.ParseConfig(meta.Connection)
+	if err != nil {
+		logger.Error(err, "Found error parsing the postgreSQL connection string")
+		return nil, err
+	}
+
+	connector := stdlib.GetConnector(*connConfig, stdlib.OptionBeforeConnect(
+		func(ctx context.Context, connConfig *pgx.ConnConfig) error {
+			authToken, err := getAwsAuthToken(ctx, meta)
+			if err != nil {
+				return err
+			}
+			connConfig.Password = authToken
+			return nil
+		}))
+
+	db := sql.OpenDB(connector)
+	if err := db.PingContext(ctx); err != nil {
+		logger.Error(err, fmt.Sprintf("Found error pinging postgreSQL: %s", err))
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 // Close disposes of postgres connections
 func (s *postgreSQLScaler) Close(context.Context) error {
+	if s.podIdentity.Provider == kedav1alpha1.PodIdentityProviderAws {
+		awsutils.ClearAwsConfig(s.metadata.awsAuthContext.awsAuthorization)
+	}
+
 	err := s.connection.Close()
 	if err != nil {
 		s.logger.Error(err, "Error closing postgreSQL connection")
@@ -271,4 +352,30 @@ func getAzureAccessToken(ctx context.Context, metadata *postgreSQLMetadata, scop
 	metadata.azureAuthContext.token = &accessToken
 
 	return metadata.azureAuthContext.token.Token, nil
+}
+
+// getAwsAuthToken generates an Amazon RDS IAM authentication token which is
+// used in place of a static password.
+func getAwsAuthToken(ctx context.Context, metadata *postgreSQLMetadata) (string, error) {
+	cfg, err := awsutils.GetAwsConfig(ctx, metadata.awsAuthContext.awsAuthorization)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := net.JoinHostPort(metadata.Host, metadata.Port)
+
+	token, err := rdsauth.BuildAuthToken(ctx, endpoint, metadata.AwsRegion, metadata.UserName, cfg.Credentials)
+	if err != nil {
+		return "", err
+	}
+
+	// The SDK returns "<host>:<port>?Action=connect&...", the AWS CLI returns "<host>:<port>/?Action=connect&...".
+	// Both carry the same valid signature, but not every endpoint accepts the SDK form: the internet access
+	// gateway of Aurora clusters created with the express configuration rejects it as an authentication failure,
+	// see https://github.com/aws/aws-sdk-go-v2/issues/3365. Remove once the SDK adds the slash itself.
+	if i := strings.IndexByte(token, '?'); i > 0 && token[i-1] != '/' {
+		token = token[:i] + "/" + token[i:]
+	}
+
+	return token, nil
 }
